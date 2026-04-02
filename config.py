@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 from pydantic_settings import BaseSettings
-from typing import Optional
+from typing import List, Optional
 import os
 
 
@@ -28,6 +28,42 @@ class Settings(BaseSettings):
     
     # Conversation memory settings
     max_history_items: int = 5
+    
+    # Web scraper / crawler settings
+    scraper_urls: List[str] = [
+
+        "https://niti.gov.in/",
+        "https://agriwelfare.gov.in/",
+        "https://www.myscheme.gov.in/",
+    ]
+    scraper_interval_hours: int = 24
+    scraper_request_timeout: int = 30
+    scraper_user_agent: str = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36 PolicyPilotBot/1.0"
+    )
+    # Crawler-specific settings
+    crawler_max_depth: int = 5
+    crawler_max_pages_per_domain: int = 500
+    crawler_request_delay: float = 1.5
+    crawler_max_retries: int = 3
+    crawler_respect_robots: bool = True
+    crawler_allowed_domains: List[str] = [
+        "india.gov.in",
+        "niti.gov.in",
+        "agriwelfare.gov.in",
+        "rural.nic.in",
+        "myscheme.gov.in",
+        "pib.gov.in"
+    ]
+    crawler_path_preferences: List[str] = [
+        "/policies/", "/schemes/", "/documents/",
+        "/publications/", "/programs/", "/initiatives/",
+        "/scheme", "/yojana"
+    ]
+    crawler_state_file: str = "crawl_state.json"
+    crawler_pdf_temp_dir: str = "tmp/policy_pdfs"
     
     class Config:
         env_file = ".env"

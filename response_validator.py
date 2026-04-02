@@ -12,7 +12,7 @@ from typing import Dict, Any, List, Optional
 logger = logging.getLogger(__name__)
 
 # Fallback answer used throughout the application
-FALLBACK_ANSWER = "Sorry, this document does not contain enough information to answer that."
+FALLBACK_ANSWER = "I don't have enough information in my knowledge base to answer that question. Please try uploading relevant documents or rephrasing your query."
 
 
 class ResponseValidator:
@@ -141,6 +141,7 @@ class ResponseValidator:
             r"the\s+(provided\s+)?document.*does\s+not\s+(mention|contain|include)",
             r"no\s+relevant\s+(information|data|content)\s+found",
             r"cannot\s+answer.*based\s+on.*provided",
+            r"don.t\s+have\s+enough\s+information\s+in\s+my\s+knowledge\s+base",
         ]
         lower = answer.lower().strip()
         return any(re.search(p, lower) for p in refusal_patterns)

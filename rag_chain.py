@@ -14,7 +14,7 @@ All steps are modular and can be individually swapped or extended.
 """
 
 import logging
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 from sqlalchemy.orm import Session
 
 from intent_extractor import IntentExtractor
@@ -60,7 +60,7 @@ class RAGChain:
     #  Main entry-point                                                    #
     # ------------------------------------------------------------------ #
 
-    def run(self, query: str, user_id: int, db: Session) -> Dict[str, Any]:
+    def run(self, query: str, user_id: int, db: Session, session_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Execute the full RAG pipeline.
 
@@ -74,12 +74,14 @@ class RAGChain:
         """
         self.logger.info(f"=== RAG Chain started for user {user_id} ===")
 
-        # ------ Step 1: Conversation history ------
-        history_items = self.memory.get_recent_history(db, user_id)
-        history_context = self.memory.format_history_context(history_items)
-        last_exchange = self.memory.get_last_exchange(db, user_id)
+        # ------ Step 1: Conversation memory context ------
+        history_context = self._get_history_context(db, user_id, session_id)
+        
+        # We also need the single last exchange (if any) to help resolve
+        # follow-up references during retrieval.
+        last_exchange = self.memory.get_last_exchange(db, user_id, session_id)
         self.logger.info(
-            f"Step 1 — History: {len(history_items)} items, "
+            f"Step 1 — History: {len(history_context)} chars, " # Changed from history_items to history_context length
             f"last_exchange={'yes' if last_exchange else 'no'}"
         )
 
@@ -120,7 +122,7 @@ class RAGChain:
                 enriched_context = "(No documents or history available yet.)"
             llm_result = self.llm.generate_answer(query, enriched_context, chat_history="")
             answer = llm_result.get("answer", "Hello! How can I help you?")
-            self._save_conversation(db, user_id, query, answer, [], True)
+            saved_session_id = self._save_conversation(db, user_id, query, answer, [], True, session_id)
             return self._build_response(
                 answer=answer,
                 sources=[],
@@ -129,13 +131,15 @@ class RAGChain:
                 intent=intent,
                 validation={"is_valid": True, "is_grounded": True,
                              "confidence": "high", "flags": ["greeting"]},
+                session_id=saved_session_id,
             )
 
         # ------ Step 5: Document retrieval ------
         retrieval_result = self.retriever.retrieve_relevant_chunks(
             search_query, user_id=user_id
         )
-        chunks = retrieval_result.get("chunks", [])
+        chunk_data = retrieval_result.get("chunk_data", [])
+        chunks = [c["text"] for c in chunk_data]
         sources = retrieval_result.get("sources", [])
         self.logger.info(f"Step 5 — Retrieved {len(chunks)} chunks")
 
@@ -146,7 +150,7 @@ class RAGChain:
         # nothing to work with (no chunks AND no history).
         if not chunks and not history_context:
             answer = FALLBACK_ANSWER
-            self._save_conversation(db, user_id, query, answer, [], False)
+            saved_session_id = self._save_conversation(db, user_id, query, answer, [], False, session_id)
             return self._build_response(
                 answer=answer,
                 sources=[],
@@ -155,20 +159,24 @@ class RAGChain:
                 intent=intent,
                 validation={"is_valid": True, "is_grounded": True,
                              "confidence": "high", "flags": ["no_documents"]},
+                session_id=saved_session_id,
             )
 
         # ------ Step 6: Re-rank chunks ------
         if chunks:
-            rerank_result = self.reranker.rerank(search_query, chunks)
+            # We pass the full chunk_data as metadatas so the reranker sorts them together
+            rerank_result = self.reranker.rerank(search_query, chunks, metadatas=chunk_data)
             ranked_chunks = rerank_result["ranked_chunks"]
+            ranked_chunk_data = rerank_result["ranked_metadatas"]
             self.logger.info(f"Step 6 — Re-ranked to {len(ranked_chunks)} chunks")
         else:
             ranked_chunks = []
+            ranked_chunk_data = []
             self.logger.info("Step 6 — No chunks to re-rank (follow-up with history only)")
 
         # ------ Step 7: Build enriched context ------
         enriched_context = self._build_enriched_context(
-            ranked_chunks, history_context, user_context
+            ranked_chunk_data, history_context, user_context
         )
         self.logger.info(f"Step 7 — Enriched context: {len(enriched_context)} chars")
 
@@ -200,9 +208,9 @@ class RAGChain:
         )
 
         # ------ Step 10: Save conversation ------
-        self._save_conversation(
+        saved_session_id = self._save_conversation(
             db, user_id, query, final_answer, sources,
-            was_successful=validation["is_valid"],
+            was_successful=validation["is_valid"], session_id=session_id
         )
 
         self.logger.info("=== RAG Chain completed ===")
@@ -214,6 +222,7 @@ class RAGChain:
             message=llm_result.get("message", ""),
             intent=intent,
             validation=validation,
+            session_id=saved_session_id,
         )
 
     # ------------------------------------------------------------------ #
@@ -221,7 +230,7 @@ class RAGChain:
     # ------------------------------------------------------------------ #
 
     def _build_enriched_context(
-        self, chunks: list, history_context: str, user_context: str
+        self, chunk_data: list, history_context: str, user_context: str
     ) -> str:
         """Combine document chunks, conversation history, and user context."""
         parts: list[str] = []
@@ -232,31 +241,57 @@ class RAGChain:
         if history_context:
             parts.append(f"[Conversation History]\n{history_context}")
 
-        if chunks:
-            chunk_text = "\n\n".join(
-                f"Document {i}:\n{c.strip()}" for i, c in enumerate(chunks, 1)
-            )
+        if chunk_data:
+            chunk_lines = []
+            for c in chunk_data:
+                document_name = c.get('document_name', c.get('source', 'Unknown source'))
+                source_url = c.get('source', '')
+                text = c.get('text', '').strip()
+                header = f"Document: {document_name}"
+                if source_url and source_url != document_name:
+                    header += f"\nSource: {source_url}"
+                chunk_lines.append(f"{header}\n{text}")
+            chunk_text = "\n\n".join(chunk_lines)
             parts.append(f"[Retrieved Documents]\n{chunk_text}")
 
         return "\n\n---\n\n".join(parts)
 
+    def _get_history_context(self, db: Session, user_id: int, session_id: Optional[str] = None) -> str:
+        """Fetch and format recent conversation history."""
+        history = self.memory.get_recent_history(db, user_id, session_id=session_id)
+        return self.memory.format_history_context(history)
+        
     def _save_conversation(
-        self, db: Session, user_id: int, query: str, answer: str,
-        sources: list, was_successful: bool
-    ) -> None:
-        """Persist the conversation turn."""
+        self,
+        db: Session,
+        user_id: int,
+        question: str,
+        answer: str,
+        sources: List[str],
+        was_successful: bool,
+        session_id: Optional[str] = None
+    ) -> Optional[str]:
+        """Persist the conversation turn. Returns the session_id used."""
         try:
-            self.memory.save_conversation(
-                db, user_id, query, answer,
-                sources=sources, was_successful=was_successful,
+            chat_record = self.memory.save_conversation(
+                db=db,
+                user_id=user_id,
+                question=question,
+                answer=answer,
+                sources=sources,
+                was_successful=was_successful,
+                session_id=session_id
             )
+            return chat_record.session_id if chat_record else session_id
         except Exception as e:
             self.logger.error(f"Failed to save conversation: {e}")
+            return session_id
 
     @staticmethod
     def _build_response(
         answer: str, sources: list, success: bool,
-        message: str, intent: str, validation: Dict[str, Any]
+        message: str, intent: str, validation: Dict[str, Any],
+        session_id: Optional[str] = None
     ) -> Dict[str, Any]:
         return {
             "answer": answer,
@@ -267,4 +302,5 @@ class RAGChain:
             "confidence": validation.get("confidence", "unknown"),
             "is_grounded": validation.get("is_grounded", False),
             "flags": validation.get("flags", []),
+            "session_id": session_id,
         }

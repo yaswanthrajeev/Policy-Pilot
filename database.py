@@ -73,6 +73,7 @@ class ChatHistory(Base):
     
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    session_id = Column(String(50), nullable=True, index=True) # ID grouping chats
     question = Column(Text, nullable=False)
     answer = Column(Text, nullable=False)
     sources = Column(Text, nullable=True)  # JSON string of sources

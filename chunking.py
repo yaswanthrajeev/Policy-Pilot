@@ -58,6 +58,7 @@ class TextChunker:
                         "id": f"{source}-{i}",
                         "metadata": {
                             "source": source,
+                            "document_name": source,
                             "chunk_index": i,
                             "chunk_size": len(chunk)
                         }

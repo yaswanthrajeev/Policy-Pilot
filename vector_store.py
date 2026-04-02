@@ -102,14 +102,65 @@ class VectorStore:
             self.logger.error(f"Error adding documents to vector store: {str(e)}")
             raise
     
-    def query(self, query_text: str, n_results: int = 5, user_id: Optional[int] = None) -> Dict[str, Any]:
+    def upsert_documents(self, documents: List[Dict[str, Any]], user_id: Optional[int] = None) -> None:
+        """
+        Upsert documents into the vector store (insert or update by ID).
+        
+        Uses ChromaDB's native upsert so that documents with the same ID
+        are overwritten rather than duplicated.  This is the preferred path
+        for the web scraper, which generates deterministic IDs.
+        
+        Args:
+            documents: List of document dicts with 'text', 'id', and 'metadata'
+            user_id: Optional user ID for user-specific storage
+        """
+        try:
+            if not documents:
+                raise ValueError("No documents provided for upsert")
+            
+            # Get appropriate collection
+            if user_id is not None:
+                collection = self.get_user_collection(user_id)
+            else:
+                collection = self.collection
+            
+            texts = [doc["text"] for doc in documents]
+            ids = [doc["id"] for doc in documents]
+            metadatas = [doc["metadata"] for doc in documents]
+            
+            if user_id is not None:
+                for meta in metadatas:
+                    meta["user_id"] = user_id
+            
+            # Upsert – same ID overwrites existing record
+            collection.upsert(
+                documents=texts,
+                metadatas=metadatas,
+                ids=ids
+            )
+            
+            self.logger.info(
+                f"Upserted {len(documents)} documents to vector store"
+                + (f" for user {user_id}" if user_id else "")
+            )
+            
+        except Exception as e:
+            self.logger.error(f"Error upserting documents to vector store: {str(e)}")
+            raise
+    
+    def query(self, query_text: str, n_results: int = 5, user_id: Optional[int] = None, session_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Query the vector store for similar documents.
+        If user_id is provided, queries BOTH the user's private collection and the
+        public default collection (which contains web scraped data), merging results.
+        If session_id is also provided, only user-uploaded chunks tagged with that
+        session_id (or no session_id) are included.
         
         Args:
             query_text: Query text to search for
             n_results: Number of top results to return
             user_id: Optional user ID for user-specific querying
+            session_id: Optional session ID to scope user uploads
             
         Returns:
             Dictionary containing retrieved documents and metadata
@@ -118,31 +169,85 @@ class VectorStore:
             if not query_text or not query_text.strip():
                 raise ValueError("Empty query provided")
             
-            # Get appropriate collection
+            clean_query = query_text.strip()
+            
+            # 1. Query Default Collection (Public / Web Scraped Data)
+            default_results = {"documents": [[]], "metadatas": [[]], "distances": [[]]}
+            try:
+                default_results = self.collection.query(
+                    query_texts=[clean_query],
+                    n_results=n_results,
+                    include=["documents", "metadatas", "distances"]
+                )
+            except Exception as e:
+                self.logger.warning(f"Error querying default collection: {e}")
+
+            # 2. Query User Collection (Private Uploads)
+            user_results = {"documents": [[]], "metadatas": [[]], "distances": [[]]}
             if user_id is not None:
-                collection = self.get_user_collection(user_id)
-            else:
-                collection = self.collection
+                try:
+                    user_collection = self.get_user_collection(user_id)
+                    user_results = user_collection.query(
+                        query_texts=[clean_query],
+                        n_results=n_results,
+                        include=["documents", "metadatas", "distances"]
+                    )
+                except Exception as e:
+                    self.logger.warning(f"Error querying user {user_id} collection: {e}")
+
+            # Extract lists (ChromaDB returns list of lists)
+            docs_d = default_results.get("documents", [[]])[0] or []
+            meta_d = default_results.get("metadatas", [[]])[0] or []
+            dist_d = default_results.get("distances", [[]])[0] or []
+
+            docs_u = user_results.get("documents", [[]])[0] or []
+            meta_u = user_results.get("metadatas", [[]])[0] or []
+            dist_u = user_results.get("distances", [[]])[0] or []
+
+            # Filter user results by session_id if provided
+            if session_id and docs_u:
+                filtered = [(d, m, di) for d, m, di in zip(docs_u, meta_u, dist_u)
+                            if m.get("session_id") == session_id or "session_id" not in m]
+                if filtered:
+                    docs_u, meta_u, dist_u = zip(*filtered)
+                    docs_u, meta_u, dist_u = list(docs_u), list(meta_u), list(dist_u)
+                else:
+                    docs_u, meta_u, dist_u = [], [], []
+
+            # Combine results
+            combined = []
+            for i in range(len(docs_d)):
+                combined.append({"doc": docs_d[i], "meta": meta_d[i], "dist": dist_d[i]})
             
-            # Query ChromaDB
-            results = collection.query(
-                query_texts=[query_text.strip()],
-                n_results=n_results,
-                include=["documents", "metadatas", "distances"]
-            )
-            
-            # Format results
-            if results['documents'] and results['documents'][0]:
-                retrieved_docs = {
-                    "documents": results['documents'][0],
-                    "metadatas": results['metadatas'][0],
-                    "distances": results['distances'][0] if 'distances' in results else None
+            for i in range(len(docs_u)):
+                combined.append({"doc": docs_u[i], "meta": meta_u[i], "dist": dist_u[i]})
+
+            # Sort by distance (lower is better in ChromaDB cosine/L2)
+            combined.sort(key=lambda x: x["dist"])
+
+            # Deduplicate by text context, keep top n_results
+            seen_texts = set()
+            merged_docs, merged_metas, merged_dists = [], [], []
+
+            for item in combined:
+                if item["doc"] not in seen_texts:
+                    seen_texts.add(item["doc"])
+                    merged_docs.append(item["doc"])
+                    merged_metas.append(item["meta"])
+                    merged_dists.append(item["dist"])
+                    
+                if len(merged_docs) >= n_results:
+                    break
+
+            if merged_docs:
+                self.logger.info(f"Retrieved {len(merged_docs)} combined documents for query")
+                return {
+                    "documents": merged_docs,
+                    "metadatas": merged_metas,
+                    "distances": merged_dists
                 }
-                
-                self.logger.info(f"Retrieved {len(retrieved_docs['documents'])} documents for query")
-                return retrieved_docs
             else:
-                self.logger.warning("No documents found for query")
+                self.logger.warning("No documents found for query in any collection")
                 return {"documents": [], "metadatas": [], "distances": []}
                 
         except Exception as e:

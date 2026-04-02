@@ -59,6 +59,7 @@ class Retriever:
                 return {
                     "chunks": [],
                     "sources": [],
+                    "chunk_data": [],
                     "is_relevant": False,
                     "message": "No relevant documents found"
                 }
@@ -67,12 +68,33 @@ class Retriever:
             filtered_chunks = []
             filtered_sources = []
             
+            chunk_data = []
+            
             for i, (doc, metadata) in enumerate(zip(results["documents"], results["metadatas"])):
                 # Include all results for now (ChromaDB handles similarity internally)
                 # In a production system, you might want to filter by distance threshold
                 if doc.strip():  # Only include non-empty documents
+                    source_val = metadata.get("source", "Unknown source") if metadata else "Unknown source"
+                    title_val = metadata.get("title", "") if metadata else ""
+                    pdf_filename = metadata.get("pdf_filename", "") if metadata else ""
+                    
+                    # Build a human-readable document name:
+                    # Prefer title > pdf_filename > source (URL/filename)
+                    if title_val and title_val.strip():
+                        document_name = title_val.strip()
+                    elif pdf_filename and pdf_filename.strip():
+                        document_name = pdf_filename.strip()
+                    else:
+                        document_name = source_val
+                    
                     filtered_chunks.append(doc)
-                    filtered_sources.append(metadata.get("source", "unknown"))
+                    filtered_sources.append(source_val)
+                    chunk_data.append({
+                        "text": doc,
+                        "source": source_val,
+                        "title": title_val,
+                        "document_name": document_name,
+                    })
             
             # Check if we have relevant results
             is_relevant = len(filtered_chunks) > 0
@@ -82,6 +104,7 @@ class Retriever:
                 return {
                     "chunks": [],
                     "sources": [],
+                    "chunk_data": [],
                     "is_relevant": False,
                     "message": "No sufficiently relevant documents found"
                 }
@@ -91,6 +114,7 @@ class Retriever:
             return {
                 "chunks": filtered_chunks,
                 "sources": list(set(filtered_sources)),  # Unique sources
+                "chunk_data": chunk_data,
                 "is_relevant": True,
                 "message": f"Found {len(filtered_chunks)} relevant chunks"
             }
@@ -100,28 +124,35 @@ class Retriever:
             return {
                 "chunks": [],
                 "sources": [],
+                "chunk_data": [],
                 "is_relevant": False,
                 "message": "Error occurred during retrieval"
             }
     
-    def format_context(self, chunks: List[str], conversation_history: str = "") -> str:
+    def format_context(self, chunk_data: List[Dict[str, str]], conversation_history: str = "") -> str:
         """
         Format retrieved chunks into a context string for the LLM.
         
         Args:
-            chunks: List of retrieved document chunks
+            chunk_data: List of dictionaries with 'text' and 'source'
             conversation_history: Optional formatted conversation history
             
         Returns:
             Formatted context string
         """
-        if not chunks:
+        if not chunk_data:
             return conversation_history if conversation_history else ""
         
         # Combine chunks with clear separation
         context_parts = []
-        for i, chunk in enumerate(chunks, 1):
-            context_parts.append(f"Document {i}:\n{chunk.strip()}")
+        for i, chunk_info in enumerate(chunk_data, 1):
+            document_name = chunk_info.get("document_name", chunk_info.get("source", "Unknown source"))
+            source = chunk_info.get("source", "Unknown source")
+            text = chunk_info.get("text", "").strip()
+            header = f"Document: {document_name}"
+            if source and source != document_name:
+                header += f"\nSource: {source}"
+            context_parts.append(f"{header}\n{text}")
         
         document_context = "\n\n".join(context_parts)
         

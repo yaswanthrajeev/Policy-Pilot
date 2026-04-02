@@ -1,7 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import Upload from '../components/Upload';
 import Chat from '../components/Chat';
 import ProfileSettings from '../components/ProfileSettings';
 import './ChatDashboard.css';
@@ -12,25 +11,24 @@ const ChatDashboard = () => {
   const [messages, setMessages] = useState([]);
   const [isDocumentUploaded, setIsDocumentUploaded] = useState(false);
   const [systemStatus, setSystemStatus] = useState(null);
-  const [userStats, setUserStats] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [showProfile, setShowProfile] = useState(false);
+  const [sessions, setSessions] = useState([]);
+  const [currentSessionId, setCurrentSessionId] = useState(null);
 
   const { isAuthenticated, token, loading, user, logout } = useAuth();
   const navigate = useNavigate();
 
-  // Check system status on mount
   useEffect(() => {
     checkSystemStatus();
   }, []);
 
-  // Fetch user stats when authenticated
   useEffect(() => {
     if (isAuthenticated && token) {
-      fetchUserStats();
       checkUserDocuments();
+      fetchSessions();
     } else {
-      setUserStats(null);
+      setSessions([]);
     }
   }, [isAuthenticated, token]);
 
@@ -47,19 +45,74 @@ const ChatDashboard = () => {
     }
   };
 
-  const fetchUserStats = async () => {
+  const fetchSessions = async () => {
     try {
-      const response = await fetch(`${API_URL}/user/stats`, {
+      const response = await fetch(`${API_URL}/chat/sessions`, {
         headers: { 'Authorization': `Bearer ${token}` }
       });
       if (response.ok) {
-        const stats = await response.json();
-        setUserStats(stats);
-        setIsDocumentUploaded(stats.total_documents > 0);
+        const data = await response.json();
+        setSessions(data);
       }
     } catch (error) {
-      console.error('Failed to fetch user stats:', error);
+      console.error('Failed to fetch sessions:', error);
     }
+  };
+
+  const loadSessionHistory = async (sessionId) => {
+    try {
+      const response = await fetch(`${API_URL}/chat/history?session_id=${sessionId}`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (response.ok) {
+        const history = await response.json();
+        const formattedMessages = [];
+        history.forEach(item => {
+          formattedMessages.push({
+            text: item.question,
+            sender: 'user',
+            timestamp: item.created_at
+          });
+          formattedMessages.push({
+            text: item.answer,
+            sender: 'bot',
+            timestamp: item.created_at
+          });
+        });
+        setMessages(formattedMessages);
+      }
+    } catch (error) {
+      console.error('Failed to load session history:', error);
+    }
+  };
+
+  const handleSessionClick = (sessionId) => {
+    setCurrentSessionId(sessionId);
+    loadSessionHistory(sessionId);
+  };
+
+  const handleDeleteSession = async (e, sessionId) => {
+    e.stopPropagation();
+    try {
+      const response = await fetch(`${API_URL}/chat/sessions/${sessionId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (response.ok) {
+        setSessions(prev => prev.filter(s => s.session_id !== sessionId));
+        if (currentSessionId === sessionId) {
+          setCurrentSessionId(null);
+          setMessages([]);
+        }
+      }
+    } catch (error) {
+      console.error('Failed to delete session:', error);
+    }
+  };
+
+  const handleNewChat = () => {
+    setCurrentSessionId(null);
+    setMessages([]);
   };
 
   const checkUserDocuments = async () => {
@@ -76,27 +129,27 @@ const ChatDashboard = () => {
     }
   };
 
-  const handleUploadSuccess = (response) => {
+  const handleUploadSuccess = useCallback((response) => {
     setIsDocumentUploaded(true);
     setMessages(prev => [...prev, {
       text: `✅ Successfully uploaded and processed document: ${response.chunks_created} chunks created`,
       sender: 'system',
       timestamp: new Date().toISOString()
     }]);
-    if (isAuthenticated) fetchUserStats();
     checkSystemStatus();
-  };
+  }, []);
 
-  const handleUploadError = (error) => {
+  const handleUploadError = useCallback((error) => {
     setMessages(prev => [...prev, {
       text: `❌ Upload failed: ${error}`,
       sender: 'system',
       timestamp: new Date().toISOString()
     }]);
-  };
+  }, []);
 
   const handleNewMessage = (message) => {
     setMessages(prev => [...prev, message]);
+    fetchSessions();
   };
 
   const getInitials = (name, email) => {
@@ -111,7 +164,6 @@ const ChatDashboard = () => {
     navigate('/');
   };
 
-  // Show loading
   if (loading) {
     return (
       <div className="dashboard-loading">
@@ -121,122 +173,111 @@ const ChatDashboard = () => {
     );
   }
 
-  // Redirect if not authenticated
   if (!isAuthenticated) {
     return <Navigate to="/auth" replace />;
   }
 
   return (
     <div className="dashboard">
-      {/* Top Bar */}
-      <header className="dashboard-topbar">
-        <div className="topbar-left">
-          <button 
-            className="sidebar-toggle" 
-            onClick={() => setSidebarOpen(!sidebarOpen)}
-            title="Toggle sidebar"
-          >
-            {sidebarOpen ? '◀' : '▶'}
+      {/* Sidebar */}
+      <aside className={`dashboard-sidebar ${sidebarOpen ? 'open' : 'collapsed'}`}>
+        <div className="sidebar-top">
+          <button onClick={handleNewChat} className="new-chat-btn" title="Start new conversation">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+            </svg>
+            New chat
           </button>
-          <div className="topbar-brand" onClick={() => navigate('/')} style={{ cursor: 'pointer' }}>
-            <span className="topbar-logo">📚</span>
-            <span className="topbar-title">PolicyPilot</span>
-          </div>
         </div>
-        <div className="topbar-right">
-          {systemStatus && (
-            <div className="topbar-status">
-              <span className={`status-dot ${systemStatus.status === 'healthy' ? 'online' : ''}`}></span>
-              <span className="status-text">{systemStatus.status === 'healthy' ? 'System Online' : systemStatus.status}</span>
+
+        <nav className="sidebar-conversations">
+          {sessions.length === 0 ? (
+            <div className="sidebar-empty">
+              <p>No previous chats</p>
             </div>
+          ) : (
+            sessions.map(session => (
+              <button
+                key={session.session_id}
+                className={`conversation-item ${currentSessionId === session.session_id ? 'active' : ''}`}
+                onClick={() => handleSessionClick(session.session_id)}
+              >
+                <svg className="conversation-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                </svg>
+                <span className="conversation-title">{session.title || 'New conversation'}</span>
+                <button
+                  className="conversation-delete"
+                  onClick={(e) => handleDeleteSession(e, session.session_id)}
+                  title="Delete conversation"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <polyline points="3 6 5 6 21 6"/>
+                    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+                  </svg>
+                </button>
+              </button>
+            ))
           )}
-          <div className="topbar-user">
-            <div className="topbar-avatar">
+        </nav>
+
+        <div className="sidebar-bottom">
+          <div className="sidebar-user" onClick={() => setShowProfile(true)}>
+            <div className="sidebar-avatar">
               {user && getInitials(user.full_name, user.email)}
             </div>
-            <div className="topbar-user-info">
-              <span className="topbar-user-name">
-                {user?.full_name || user?.email?.split('@')[0]}
-              </span>
-              <span className="topbar-user-email">{user?.email}</span>
-            </div>
+            <span className="sidebar-username">
+              {user?.full_name || user?.email?.split('@')[0]}
+            </span>
           </div>
-          <button className="topbar-settings" onClick={() => setShowProfile(true)} title="Profile & Memory Settings">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="12" r="3"/>
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
-            </svg>
-          </button>
-          <button className="topbar-logout" onClick={handleLogout} title="Logout">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <button className="sidebar-logout-btn" onClick={handleLogout} title="Logout">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
               <polyline points="16 17 21 12 16 7"/>
               <line x1="21" y1="12" x2="9" y2="12"/>
             </svg>
           </button>
         </div>
-      </header>
+      </aside>
 
-      <div className="dashboard-body">
-        {/* Sidebar */}
-        <aside className={`dashboard-sidebar ${sidebarOpen ? 'open' : 'collapsed'}`}>
-          {/* Stats */}
-          <div className="sidebar-section">
-            <h4 className="sidebar-label">Your Stats</h4>
-            <div className="stats-cards">
-              <div className="stat-card">
-                <span className="stat-card-value">{userStats?.total_documents ?? 0}</span>
-                <span className="stat-card-label">Documents</span>
-              </div>
-              <div className="stat-card">
-                <span className="stat-card-value">{userStats?.total_conversations ?? 0}</span>
-                <span className="stat-card-label">Conversations</span>
-              </div>
-              <div className="stat-card">
-                <span className="stat-card-value">{userStats?.successful_conversations ?? 0}</span>
-                <span className="stat-card-label">Successful</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Upload */}
-          <div className="sidebar-section">
-            <h4 className="sidebar-label">Upload Document</h4>
-            <Upload 
-              onUploadSuccess={handleUploadSuccess}
-              onUploadError={handleUploadError}
-            />
-          </div>
-
-          {/* System Info */}
+      {/* Main Area */}
+      <div className="dashboard-main-wrapper">
+        {/* Top bar - minimal */}
+        <header className="dashboard-topbar">
+          <button
+            className="sidebar-toggle"
+            onClick={() => setSidebarOpen(!sidebarOpen)}
+            title="Toggle sidebar"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="3" y1="12" x2="21" y2="12"/>
+              <line x1="3" y1="6" x2="21" y2="6"/>
+              <line x1="3" y1="18" x2="21" y2="18"/>
+            </svg>
+          </button>
+          <span className="topbar-title">PolicyPilot</span>
           {systemStatus && (
-            <div className="sidebar-section sidebar-system">
-              <h4 className="sidebar-label">System</h4>
-              <div className="system-info">
-                <div className="system-row">
-                  <span>Version</span>
-                  <span>{systemStatus.version}</span>
-                </div>
-                <div className="system-row">
-                  <span>Documents</span>
-                  <span>{systemStatus.documents_in_store}</span>
-                </div>
-              </div>
+            <div className="topbar-status">
+              <span className={`status-dot ${systemStatus.status === 'healthy' ? 'online' : ''}`}></span>
             </div>
           )}
-        </aside>
+        </header>
 
         {/* Main Chat Area */}
         <main className="dashboard-main">
-          <Chat 
+          <Chat
             messages={messages}
             onNewMessage={handleNewMessage}
             isDocumentUploaded={isDocumentUploaded}
+            sessionId={currentSessionId}
+            onSessionCreated={(id) => setCurrentSessionId(id)}
+            onUploadSuccess={handleUploadSuccess}
+            onUploadError={handleUploadError}
           />
         </main>
       </div>
 
-      {/* Profile & Memory Settings Overlay */}
+      {/* Profile Settings Overlay */}
       {showProfile && (
         <ProfileSettings onClose={() => setShowProfile(false)} />
       )}

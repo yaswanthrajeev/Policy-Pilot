@@ -1,4 +1,5 @@
 import React from 'react';
+import ReactMarkdown from 'react-markdown';
 import './Message.css';
 
 const Message = ({ message }) => {
@@ -15,16 +16,23 @@ const Message = ({ message }) => {
     <div className={`message ${sender}-message`}>
       <div className="message-content">
         <div className="message-text">
-          {text}
+          {sender === 'bot' ? (
+            <ReactMarkdown
+              components={{
+                // Make links open in new tab
+                a: ({ node, ...props }) => (
+                  <a {...props} target="_blank" rel="noopener noreferrer" />
+                ),
+                // Prevent nested <p> tags causing layout issues
+                p: ({ node, ...props }) => <p {...props} />,
+              }}
+            >
+              {text}
+            </ReactMarkdown>
+          ) : (
+            text
+          )}
         </div>
-        
-        {sources && sources.length > 0 && (
-          <div className="message-sources">
-            <small>
-              📄 Sources: {sources.join(', ')}
-            </small>
-          </div>
-        )}
         
         <div className="message-timestamp">
           {formatTimestamp(timestamp)}

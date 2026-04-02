@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from datetime import datetime
 import json
 import logging
+import uuid
 
 from database import ChatHistory, User
 
@@ -37,7 +38,8 @@ class ConversationMemory:
         question: str,
         answer: str,
         sources: List[str] = None,
-        was_successful: bool = True
+        was_successful: bool = True,
+        session_id: Optional[str] = None
     ) -> ChatHistory:
         """
         Save a conversation exchange to the database.
@@ -56,8 +58,12 @@ class ConversationMemory:
         try:
             sources_json = json.dumps(sources) if sources else None
             
+            if session_id is None:
+                session_id = str(uuid.uuid4())
+                
             chat_record = ChatHistory(
                 user_id=user_id,
+                session_id=session_id,
                 question=question,
                 answer=answer,
                 sources=sources_json,
@@ -80,7 +86,8 @@ class ConversationMemory:
         self,
         db: Session,
         user_id: int,
-        limit: int = None
+        limit: int = None,
+        session_id: Optional[str] = None
     ) -> List[Dict]:
         """
         Get recent conversation history for a user.
@@ -100,11 +107,12 @@ class ConversationMemory:
             if limit is None:
                 limit = self.fetch_limit
             
+            query = db.query(ChatHistory).filter(ChatHistory.user_id == user_id, ChatHistory.was_successful == True)
+            if session_id:
+                query = query.filter(ChatHistory.session_id == session_id)
+                
             history = (
-                db.query(ChatHistory)
-                .filter(ChatHistory.user_id == user_id)
-                .filter(ChatHistory.was_successful == True)
-                .order_by(ChatHistory.created_at.desc())
+                query.order_by(ChatHistory.created_at.desc())
                 .limit(limit)
                 .all()
             )
@@ -127,7 +135,7 @@ class ConversationMemory:
             self.logger.error(f"Error retrieving history: {str(e)}")
             return []
     
-    def get_last_exchange(self, db: Session, user_id: int) -> Optional[Dict]:
+    def get_last_exchange(self, db: Session, user_id: int, session_id: Optional[str] = None) -> Optional[Dict]:
         """
         Return the single most-recent successful Q&A pair.
         
@@ -136,13 +144,11 @@ class ConversationMemory:
         eligibility for that?").
         """
         try:
-            item = (
-                db.query(ChatHistory)
-                .filter(ChatHistory.user_id == user_id)
-                .filter(ChatHistory.was_successful == True)
-                .order_by(ChatHistory.created_at.desc())
-                .first()
-            )
+            query = db.query(ChatHistory).filter(ChatHistory.user_id == user_id, ChatHistory.was_successful == True)
+            if session_id:
+                query = query.filter(ChatHistory.session_id == session_id)
+                
+            item = query.order_by(ChatHistory.created_at.desc()).first()
             if not item:
                 return None
             return {

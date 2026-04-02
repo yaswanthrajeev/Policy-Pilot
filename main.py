@@ -12,10 +12,11 @@ This module provides the FastAPI application with:
 - Multi-step RAG chain orchestration
 """
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, status
+from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, status, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from sqlalchemy import func
 import tempfile
 import os
 import logging
@@ -43,6 +44,7 @@ from user_memory import UserMemoryManager
 from reranker import ChunkReranker
 from response_validator import ResponseValidator
 from rag_chain import RAGChain
+from scraper_updater import ScraperUpdater
 
 # Configure logging
 logging.basicConfig(
@@ -102,13 +104,64 @@ rag_chain = RAGChain(
     response_validator=response_validator,
 )
 
+# ── Web Scraper Updater ──
+scraper_updater = ScraperUpdater(
+    vector_store=vector_store,
+    text_chunker=text_chunker,
+    pdf_processor=pdf_processor,
+    target_urls=settings.scraper_urls,
+    allowed_domains=settings.crawler_allowed_domains,
+    max_depth=settings.crawler_max_depth,
+    max_pages_per_domain=settings.crawler_max_pages_per_domain,
+    request_delay=settings.crawler_request_delay,
+    max_retries=settings.crawler_max_retries,
+    request_timeout=settings.scraper_request_timeout,
+    respect_robots=settings.crawler_respect_robots,
+    path_preferences=settings.crawler_path_preferences,
+    state_file=settings.crawler_state_file,
+    pdf_temp_dir=settings.crawler_pdf_temp_dir,
+    user_agent=settings.scraper_user_agent,
+)
+
 logger.info("PolicyPilot RAG Chatbot API initialized successfully (advanced pipeline)")
+
+# ── APScheduler lifecycle ──
+from apscheduler.schedulers.background import BackgroundScheduler
+
+scheduler = BackgroundScheduler()
+
+
+@app.on_event("startup")
+def start_scraper_scheduler():
+    """Start the periodic web-scraper job when the server boots."""
+    scheduler.add_job(
+        scraper_updater.run,
+        trigger="interval",
+        hours=settings.scraper_interval_hours,
+        id="web_scraper_job",
+        name="Periodic Web Scraper",
+        replace_existing=True,
+        next_run_time=None,  # don't fire immediately; use /admin/scraper/trigger
+    )
+    scheduler.start()
+    logger.info(
+        f"Scraper scheduler started — interval={settings.scraper_interval_hours}h, "
+        f"urls={len(settings.scraper_urls)}"
+    )
+
+
+@app.on_event("shutdown")
+def stop_scraper_scheduler():
+    """Gracefully shut down the scheduler."""
+    scheduler.shutdown(wait=False)
+    logger.info("Scraper scheduler stopped")
 
 
 # ============== Pydantic Schemas ==============
 
 class QueryRequest(BaseModel):
     query: str
+    session_id: Optional[str] = None
 
 
 class QueryResponse(BaseModel):
@@ -116,6 +169,7 @@ class QueryResponse(BaseModel):
     sources: list
     success: bool
     message: str
+    session_id: Optional[str] = None
 
 
 class UploadResponse(BaseModel):
@@ -158,6 +212,7 @@ class AdvancedQueryResponse(BaseModel):
     sources: list
     success: bool
     message: str
+    session_id: Optional[str] = None
     intent: str = "question"
     confidence: str = "unknown"
     is_grounded: bool = False
@@ -329,12 +384,14 @@ async def get_current_user_info(current_user: User = Depends(get_current_user)):
 @app.post("/documents/upload", response_model=UploadResponse)
 async def upload_document(
     file: UploadFile = File(...),
+    session_id: Optional[str] = Form(None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
     Upload and process a PDF file for the authenticated user.
     Documents are stored in user-specific vector store collection.
+    If session_id is provided, chunks are tagged with it for session-scoped retrieval.
     """
     try:
         logger.info(f"User {current_user.email} uploading file: {file.filename}")
@@ -379,9 +436,14 @@ async def upload_document(
                 db.commit()
                 raise ValueError("No chunks created from PDF")
             
+            # Tag chunks with session_id if provided
+            if session_id:
+                for doc in documents:
+                    doc["metadata"]["session_id"] = session_id
+
             # Store in user-specific vector database collection
             vector_store.add_documents(documents, user_id=current_user.id)
-            logger.info(f"Stored {len(documents)} chunks for user {current_user.id}")
+            logger.info(f"Stored {len(documents)} chunks for user {current_user.id}, session {session_id}")
             
             # Update document record
             db_document.chunks_count = len(documents)
@@ -482,24 +544,26 @@ async def query_documents(
         query = request.query.strip()
         logger.info(f"User {current_user.email} query: {query[:100]}...")
         
-        # Check if user has any documents
+        # Check if user has any documents or if there are default scraped documents
         doc_count = vector_store.get_collection_count(user_id=current_user.id)
-        if doc_count == 0:
+        default_count = vector_store.get_collection_count()
+        if doc_count == 0 and default_count == 0:
             return QueryResponse(
-                answer="Please upload a PDF document first before asking questions.",
+                answer="Please upload a PDF document first, or wait for the web scraper to finish fetching data.",
                 sources=[],
                 success=True,
-                message="No documents available"
+                message="No documents available in system"
             )
         
         # Run the full advanced RAG chain
-        result = rag_chain.run(query, current_user.id, db)
+        result = rag_chain.run(query, current_user.id, db, session_id=request.session_id)
         
         return QueryResponse(
             answer=result["answer"],
             sources=result["sources"],
             success=result["success"],
             message=result["message"],
+            session_id=result.get("session_id"),
         )
         
     except HTTPException:
@@ -533,19 +597,21 @@ async def advanced_query_documents(
         logger.info(f"Advanced query from {current_user.email}: {query[:100]}...")
         
         doc_count = vector_store.get_collection_count(user_id=current_user.id)
-        if doc_count == 0:
+        default_count = vector_store.get_collection_count()
+        
+        if doc_count == 0 and default_count == 0:
             return AdvancedQueryResponse(
-                answer="Please upload a PDF document first before asking questions.",
+                answer="Please upload a PDF document first, or wait for the web scraper to finish fetching data.",
                 sources=[],
                 success=True,
-                message="No documents available",
+                message="No documents available in system",
                 intent="question",
                 confidence="high",
                 is_grounded=True,
                 flags=["no_documents"],
             )
         
-        result = rag_chain.run(query, current_user.id, db)
+        result = rag_chain.run(query, current_user.id, db, session_id=request.session_id)
         
         return AdvancedQueryResponse(**result)
         
@@ -567,15 +633,18 @@ async def advanced_query_documents(
 
 @app.get("/chat/history", response_model=List[ChatHistoryResponse])
 async def get_chat_history(
+    session_id: Optional[str] = None,
     limit: int = 50,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Get conversation history for the current user."""
+    query = db.query(ChatHistory).filter(ChatHistory.user_id == current_user.id)
+    if session_id:
+        query = query.filter(ChatHistory.session_id == session_id)
+        
     history = (
-        db.query(ChatHistory)
-        .filter(ChatHistory.user_id == current_user.id)
-        .order_by(ChatHistory.created_at.desc())
+        query.order_by(ChatHistory.created_at.desc())
         .limit(limit)
         .all()
     )
@@ -589,6 +658,71 @@ async def get_chat_history(
         )
         for item in reversed(history)  # Return in chronological order
     ]
+
+
+@app.get("/chat/sessions")
+async def get_chat_sessions(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Get all distinct conversation sessions for the current user."""
+    sessions = (
+        db.query(
+            ChatHistory.session_id,
+            func.min(ChatHistory.created_at).label("started_at"),
+            func.max(ChatHistory.created_at).label("last_active"),
+            func.count(ChatHistory.id).label("message_count")
+        )
+        .filter(ChatHistory.user_id == current_user.id)
+        .group_by(ChatHistory.session_id)
+        .order_by(func.max(ChatHistory.created_at).desc())
+        .all()
+    )
+    
+    result = []
+    for s in sessions:
+        if not s.session_id:
+            continue
+        first_msg = (
+            db.query(ChatHistory)
+            .filter(ChatHistory.user_id == current_user.id, ChatHistory.session_id == s.session_id)
+            .order_by(ChatHistory.created_at.asc())
+            .first()
+        )
+        
+        result.append({
+            "session_id": s.session_id,
+            "title": first_msg.question if first_msg else "New Chat",
+            "started_at": s.started_at.isoformat() if s.started_at else None,
+            "last_active": s.last_active.isoformat() if s.last_active else None,
+            "message_count": s.message_count
+        })
+        
+    return result
+
+
+@app.delete("/chat/sessions/{session_id}")
+async def delete_chat_session(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Delete a specific conversation session and all its messages."""
+    deleted = (
+        db.query(ChatHistory)
+        .filter(
+            ChatHistory.user_id == current_user.id,
+            ChatHistory.session_id == session_id
+        )
+        .delete()
+    )
+    db.commit()
+    
+    if deleted == 0:
+        raise HTTPException(status_code=404, detail="Session not found")
+    
+    logger.info(f"Deleted session {session_id} ({deleted} messages) for user {current_user.email}")
+    return {"message": f"Deleted session with {deleted} messages", "deleted_count": deleted}
 
 
 @app.delete("/chat/history")
@@ -776,13 +910,13 @@ async def query_documents_legacy(request: QueryRequest):
         
         query = request.query.strip()
         
-        doc_count = vector_store.get_collection_count()
-        if doc_count == 0:
+        default_count = vector_store.get_collection_count()
+        if default_count == 0:
             return QueryResponse(
-                answer="Please upload a PDF document first before asking questions.",
+                answer="Please upload a PDF document first, or wait for the web scraper to finish fetching data.",
                 sources=[],
                 success=True,
-                message="No documents available"
+                message="No documents available in system"
             )
         
         retrieval_result = retriever.retrieve_relevant_chunks(query)
@@ -815,6 +949,53 @@ async def query_documents_legacy(request: QueryRequest):
             success=False,
             message=f"Error occurred: {str(e)}"
         )
+
+
+# ============== Admin / Scraper Endpoints ==============
+
+import threading
+
+_scraper_lock = threading.Lock()
+_scraper_running = False
+
+
+@app.post("/admin/scraper/trigger")
+async def trigger_scraper():
+    """
+    Manually trigger the web scraper in a background thread.
+    Returns immediately so other endpoints (login, query, etc.) stay responsive.
+    """
+    global _scraper_running
+
+    if _scraper_running:
+        return {"message": "Scraper is already running", "status": "busy"}
+
+    def _run_in_background():
+        global _scraper_running
+        with _scraper_lock:
+            _scraper_running = True
+            try:
+                logger.info("Background scraper run starting")
+                scraper_updater.run()
+                logger.info("Background scraper run completed")
+            except Exception as e:
+                logger.error(f"Background scraper run failed: {e}", exc_info=True)
+            finally:
+                _scraper_running = False
+
+    thread = threading.Thread(target=_run_in_background, daemon=True)
+    thread.start()
+    logger.info("Manual scraper trigger received — running in background")
+
+    return {"message": "Scraper started in background", "status": "started"}
+
+
+@app.get("/admin/scraper/status")
+async def scraper_status():
+    """Return the last-run timestamp, summary statistics, and running state."""
+    status = scraper_updater.get_status()
+    status["is_running"] = _scraper_running
+    return status
 
 
 if __name__ == "__main__":
