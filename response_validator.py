@@ -112,9 +112,9 @@ class ResponseValidator:
         # 5. Build citations
         citations = self._build_citations(sources) if sources else []
 
-        # 6. Append citation line if present
+        # 6. Append citation line only when user explicitly asks for sources
         final_answer = answer.strip()
-        if citations:
+        if citations and self._should_append_citations(query):
             citation_line = "\n\n📄 Sources: " + ", ".join(citations)
             final_answer += citation_line
 
@@ -176,6 +176,28 @@ class ResponseValidator:
                 seen.add(src)
                 citations.append(src)
         return citations
+
+    def _should_append_citations(self, query: str) -> bool:
+        """Return True only when the user explicitly asks for references/sources."""
+        if not query:
+            return False
+
+        q = query.lower()
+        citation_triggers = [
+            "source",
+            "sources",
+            "citation",
+            "citations",
+            "reference",
+            "references",
+            "where did you get",
+            "where is this from",
+            "proof",
+            "link",
+            "links",
+            "document name",
+        ]
+        return any(trigger in q for trigger in citation_triggers)
 
     def _fallback_result(self, flags: List[str],
                          sources: Optional[List[str]] = None,
