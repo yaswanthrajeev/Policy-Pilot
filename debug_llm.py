@@ -37,9 +37,15 @@ result_empty = llm_client.generate_answer(test_query, "")
 print(f"Answer with empty context: {result_empty['answer']}")
 
 # Test the exact prompt format
-print(f"\n=== Testing exact prompt format ===")
-prompt = llm_client.build_prompt(test_query, test_context)
-print("Generated prompt:")
+print(f"\n=== Testing exact message format ===")
+from llm_client import SYSTEM_PROMPT
+user_msg = llm_client._build_user_message(test_query, test_context)
+print("System prompt (first 200 chars):")
 print("="*50)
-print(prompt)
+print(SYSTEM_PROMPT[:200] + "...")
 print("="*50)
+print("\nUser message:")
+print("="*50)
+print(user_msg)
+print("="*50)
+

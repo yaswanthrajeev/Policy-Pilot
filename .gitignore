@@ -34,6 +34,17 @@ ENV/
 # ChromaDB data
 db/
 
+# SQL Database
+*.sqlite
+*.sqlite3
+policypilot.db
+
+# Temporary and large data files
+extracted_data_dump.json
+db.zip
+crawl_state.json
+myscheme_state.json
+
 # Temporary files
 *.tmp
 *.temp

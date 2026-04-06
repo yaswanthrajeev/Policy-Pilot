@@ -170,26 +170,40 @@ class RetryHandler:
     """Make HTTP GET requests with exponential backoff on transient errors."""
 
     RETRYABLE_CODES = {429, 500, 502, 503, 504}
+    # 403 is NOT retryable — it means the server is actively blocking us.
+    NON_RETRYABLE_CODES = {401, 403, 404, 405, 410}
 
     def __init__(self, max_retries: int = 3, timeout: int = 30,
                  headers: Optional[Dict[str, str]] = None):
         self.max_retries = max_retries
         self.timeout = timeout
         self.headers = headers or {}
+        # Use a persistent session for cookie handling & connection reuse
+        self.session = requests.Session()
+        self.session.headers.update(self.headers)
 
     def get(self, url: str, extra_headers: Optional[Dict[str, str]] = None) -> requests.Response:
         """
         Fetch *url* with up to ``max_retries`` attempts.
 
         Raises ``requests.RequestException`` if all attempts fail.
+        403/404 fail immediately without retrying.
         """
         merged = {**self.headers, **(extra_headers or {})}
         last_exc: Optional[Exception] = None
 
         for attempt in range(self.max_retries + 1):
             try:
-                resp = requests.get(url, headers=merged, timeout=self.timeout,
-                                    allow_redirects=True)
+                resp = self.session.get(url, headers=merged, timeout=self.timeout,
+                                        allow_redirects=True)
+
+                # Fail-fast on permanent blocks (403, 404, etc.)
+                if resp.status_code in self.NON_RETRYABLE_CODES:
+                    logger.warning(
+                        f"[SKIP] {resp.status_code} for {url} — not retryable, skipping"
+                    )
+                    resp.raise_for_status()
+
                 if resp.status_code in self.RETRYABLE_CODES and attempt < self.max_retries:
                     wait = 2 ** attempt
                     logger.warning(
@@ -202,6 +216,10 @@ class RetryHandler:
                 return resp
             except requests.RequestException as e:
                 last_exc = e
+                # Don't retry if the error is a permanent block
+                status = getattr(getattr(e, 'response', None), 'status_code', None)
+                if status in self.NON_RETRYABLE_CODES:
+                    break
                 if attempt < self.max_retries:
                     wait = 2 ** attempt
                     logger.warning(
@@ -365,7 +383,8 @@ class HTMLProcessor:
 
     # Tags that are boilerplate (not useful policy content)
     BOILERPLATE_TAGS = {"script", "style", "nav", "footer", "header", "aside",
-                        "noscript", "iframe", "form", "svg", "button"}
+                        "noscript", "iframe", "form", "svg", "button",
+                        "menu", "dialog", "template"}
 
     def extract(self, html: str, url: str) -> Tuple[str, Dict[str, str]]:
         """
@@ -398,12 +417,11 @@ class HTMLProcessor:
         if description:
             sections.append(f"Description: {description}")
 
-        # Headings
+        # Headings — output clean text without H1:/H2: tag prefixes
         for heading in body.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
             text = heading.get_text(strip=True)
             if text:
-                level = heading.name  # e.g. "h1"
-                sections.append(f"\n{level.upper()}: {text}")
+                sections.append(f"\n{text}")
 
         # Tables → readable text
         for table in body.find_all("table"):
@@ -430,6 +448,15 @@ class HTMLProcessor:
         full_text = re.sub(r"\n{3,}", "\n\n", full_text)
         full_text = re.sub(r"[ \t]+", " ", full_text)
         full_text = full_text.strip()
+
+        # Deduplicate consecutive identical lines
+        lines = full_text.split("\n")
+        deduped: List[str] = []
+        for line in lines:
+            stripped = line.strip()
+            if not deduped or stripped != deduped[-1].strip():
+                deduped.append(line)
+        full_text = "\n".join(deduped)
 
         metadata = {
             "source": url,
@@ -609,7 +636,15 @@ class PolicyCrawler:
         default_headers = {
             "User-Agent": user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+            "Accept-Encoding": "gzip, deflate, br",
+            "DNT": "1",
+            "Connection": "keep-alive",
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-User": "?1",
         }
 
         # Components
@@ -732,7 +767,7 @@ class PolicyCrawler:
         """Extract text from HTML, chunk, and upsert. Returns chunk count."""
         try:
             text, metadata = self.html_processor.extract(html, url)
-            if not text or len(text.strip()) < 50:
+            if not text or len(text.strip()) < 200:
                 logger.warning(f"[SKIP] Too little text from {url}")
                 return 0
 
