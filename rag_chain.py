@@ -110,27 +110,27 @@ class RAGChain:
         self.logger.info(f"Step 4 — User context length: {len(user_context)} chars")
 
         # ------ Step 4b: Handle greetings / pure conversational intents ------
-        # Greetings and simple conversational messages don't need document
-        # retrieval at all — let the LLM respond naturally using only the
+        # Greetings, thanks, clarifications, and casual messages don't need
+        # document retrieval — let the LLM respond naturally using only the
         # user context and conversation history.
-        if intent in ("greeting",):
+        if intent in ("greeting", "clarification", "thanks", "casual", "out_of_scope"):
             enriched_context = self._build_enriched_context(
                 [], history_context, user_context
             )
-            # Even an empty enriched_context is okay — the LLM can greet back
+            # Ensure we always pass non-empty context so the LLM is called
             if not enriched_context.strip():
                 enriched_context = "(No documents or history available yet.)"
             llm_result = self.llm.generate_answer(query, enriched_context, chat_history="")
-            answer = llm_result.get("answer", "Hello! How can I help you?")
+            answer = llm_result.get("answer", "Hello! I'm PolicyPilot — I can help you understand government schemes and policies. Feel free to ask me anything!")
             saved_session_id = self._save_conversation(db, user_id, query, answer, [], True, session_id)
             return self._build_response(
                 answer=answer,
                 sources=[],
                 success=True,
-                message="Greeting handled",
+                message="Conversational response",
                 intent=intent,
                 validation={"is_valid": True, "is_grounded": True,
-                             "confidence": "high", "flags": ["greeting"]},
+                             "confidence": "high", "flags": ["conversational"]},
                 session_id=saved_session_id,
             )
 
@@ -144,22 +144,14 @@ class RAGChain:
         self.logger.info(f"Step 5 — Retrieved {len(chunks)} chunks")
 
         # Handle no-document case —
-        # If this is a follow-up question AND we have conversation history,
-        # we should still let the LLM answer using the history context rather
-        # than returning a hard fallback.  Only bail out if there is truly
-        # nothing to work with (no chunks AND no history).
-        if not chunks and not history_context:
-            answer = FALLBACK_ANSWER
-            saved_session_id = self._save_conversation(db, user_id, query, answer, [], False, session_id)
-            return self._build_response(
-                answer=answer,
-                sources=[],
-                success=True,
-                message="No relevant information found",
-                intent=intent,
-                validation={"is_valid": True, "is_grounded": True,
-                             "confidence": "high", "flags": ["no_documents"]},
-                session_id=saved_session_id,
+        # Even when no chunks are retrieved, we ALWAYS let the LLM handle
+        # the response.  The system prompt instructs it to suggest related
+        # topics, handle general knowledge briefly, or respond conversationally.
+        # We only log a warning; we never return a hard fallback here.
+        if not chunks:
+            self.logger.warning(
+                f"No chunks retrieved for query: {search_query[:80]}. "
+                f"History available: {bool(history_context)}"
             )
 
         # ------ Step 6: Re-rank chunks ------
@@ -178,6 +170,9 @@ class RAGChain:
         enriched_context = self._build_enriched_context(
             ranked_chunk_data, history_context, user_context
         )
+        # Ensure the LLM always receives something — even if no docs/history
+        if not enriched_context.strip():
+            enriched_context = "(No documents or history available yet.)"
         self.logger.info(f"Step 7 — Enriched context: {len(enriched_context)} chars")
 
         # ------ Step 8: LLM generation ------

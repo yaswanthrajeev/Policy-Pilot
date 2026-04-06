@@ -4,6 +4,7 @@ import fitz  # PyMuPDF - note: package name is PyMuPDF but import is fitz
 import pdfplumber
 import re
 import logging
+import unicodedata
 from typing import List, Tuple
 from pathlib import Path
 
@@ -48,22 +49,40 @@ class PDFProcessor:
             raise
     
     def clean_text(self, text: str) -> str:
-        """Clean extracted text by removing excess whitespace and fixing encoding issues."""
+        """Clean extracted text by removing excess whitespace, OCR artifacts, and fixing encoding."""
         try:
-            # Remove excess whitespace
-            text = re.sub(r'\s+', ' ', text)
-            
-            # Remove common PDF artifacts
-            text = re.sub(r'\x0c', ' ', text)  # Form feed characters
-            text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\xff]', '', text)  # Control characters
-            
+            # Unicode normalization (handles non-standard chars from scanned PDFs)
+            text = unicodedata.normalize("NFKD", text)
+
+            # Replace common ligatures and special chars
+            text = text.replace("\ufb01", "fi").replace("\ufb02", "fl")
+            text = text.replace("\u2019", "'").replace("\u2018", "'")
+            text = text.replace("\u201c", '"').replace("\u201d", '"')
+
+            # Remove form feed and control characters
+            text = re.sub(r'\x0c', ' ', text)
+            text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text)
+
+            # Remove garbled OCR character sequences (e.g., *", \", scattered quotes)
+            text = re.sub(r'[*"\\]{2,}', ' ', text)
+            # Remove isolated single special characters between words
+            text = re.sub(r'(?<=\w)\s*[*"\\`^~]+\s*(?=\w)', ' ', text)
+
+            # Rejoin hyphenated line-break words (e.g., "Depart-\nment" -> "Department")
+            text = re.sub(r'(\w)-\s*\n\s*(\w)', r'\1\2', text)
+
             # Normalize line breaks
-            text = text.replace('\n\n', '\n').replace('\r\n', '\n')
-            
-            # Strip leading/trailing whitespace
-            text = text.strip()
-            
-            return text
+            text = text.replace('\r\n', '\n')
+
+            # Collapse excessive whitespace (but preserve single newlines for structure)
+            text = re.sub(r'[ \t]+', ' ', text)
+            text = re.sub(r'\n{3,}', '\n\n', text)
+
+            # Strip leading/trailing whitespace per line and overall
+            lines = [line.strip() for line in text.split('\n')]
+            text = '\n'.join(line for line in lines if line)
+
+            return text.strip()
         except Exception as e:
             self.logger.error(f"Error cleaning text: {str(e)}")
             return text

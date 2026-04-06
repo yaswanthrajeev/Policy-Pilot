@@ -112,8 +112,15 @@ class ResponseValidator:
         # 5. Build citations
         citations = self._build_citations(sources) if sources else []
 
-        # 6. Append citation line only when user explicitly asks for sources
+        # 6. Post-process: strip LLM-generated source/citation lines
+        #    The LLM sometimes adds its own "Sources:" sections or fabricated
+        #    URLs despite prompt instructions. Remove them unless the user
+        #    explicitly asked for sources.
         final_answer = answer.strip()
+        if not self._should_append_citations(query):
+            final_answer = self._strip_llm_citations(final_answer)
+
+        # 7. Append OUR citation line only when user explicitly asks for sources
         if citations and self._should_append_citations(query):
             citation_line = "\n\n📄 Sources: " + ", ".join(citations)
             final_answer += citation_line
@@ -178,26 +185,67 @@ class ResponseValidator:
         return citations
 
     def _should_append_citations(self, query: str) -> bool:
-        """Return True only when the user explicitly asks for references/sources."""
+        """Return True only when the user explicitly asks for sources/citations."""
         if not query:
             return False
-
-        q = query.lower()
-        citation_triggers = [
-            "source",
-            "sources",
-            "citation",
-            "citations",
-            "reference",
-            "references",
-            "where did you get",
-            "where is this from",
-            "proof",
-            "link",
-            "links",
-            "document name",
+        citation_keywords = [
+            "source", "sources", "citation", "citations", "reference",
+            "references", "where did you get", "proof", "link", "links",
+            "document name", "document names",
         ]
-        return any(trigger in q for trigger in citation_triggers)
+        lower_query = query.lower()
+        return any(kw in lower_query for kw in citation_keywords)
+
+    def _strip_llm_citations(self, text: str) -> str:
+        """
+        Remove LLM-generated source/citation/URL lines from the response.
+
+        Catches patterns like:
+          - "Sources: ..." or "📄 Sources: ..."
+          - "References: ..."
+          - Standalone URL lines (https://...)
+          - "Visit: https://..."
+          - Lines that are just URLs with optional labels
+        """
+        lines = text.split("\n")
+        cleaned = []
+        skip_rest = False
+
+        for line in lines:
+            stripped = line.strip()
+            lower = stripped.lower()
+
+            # Detect a "Sources:" / "References:" / "Citations:" header line
+            # and skip it + everything after (these are typically at the end)
+            if re.match(r"^(📄\s*)?(sources?|references?|citations?)\s*[:：]", lower):
+                skip_rest = True
+                continue
+
+            if skip_rest:
+                # Keep skipping lines that look like source entries (URLs, bullets with URLs)
+                if (re.search(r"https?://", stripped)
+                        or stripped.startswith("-")
+                        or stripped.startswith("•")
+                        or stripped.startswith("*")
+                        or stripped == ""):
+                    continue
+                else:
+                    # Non-source content found — stop skipping
+                    skip_rest = False
+
+            # Remove standalone lines that are just URLs
+            if re.match(r"^[\-\*•]?\s*(https?://\S+)\s*$", stripped):
+                continue
+
+            # Remove lines like "Visit: https://..." or "Check: https://..."
+            if re.match(r"^(visit|check|go to|see|link)\s*[:：]\s*https?://", lower):
+                continue
+
+            cleaned.append(line)
+
+        result = "\n".join(cleaned).strip()
+        # Remove trailing blank lines that may remain
+        return re.sub(r"\n{3,}", "\n\n", result)
 
     def _fallback_result(self, flags: List[str],
                          sources: Optional[List[str]] = None,

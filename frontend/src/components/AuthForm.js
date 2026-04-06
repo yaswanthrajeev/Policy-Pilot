@@ -31,8 +31,8 @@ const AuthForm = () => {
         setLocalError('Passwords do not match');
         return;
       }
-      if (password.length < 6) {
-        setLocalError('Password must be at least 6 characters');
+      if (password.length < 8) {
+        setLocalError('Password must be at least 8 characters');
         return;
       }
     }
@@ -127,7 +127,7 @@ const AuthForm = () => {
               id="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="At least 6 characters"
+              placeholder="At least 8 characters"
               required
               disabled={isSubmitting}
             />

@@ -13,9 +13,9 @@ class Settings(BaseSettings):
     groq_api_key: str
     model_name: str = "llama3-8b-8192"
     embedding_model: str = "all-MiniLM-L6-v2"
-    chunk_size: int = 500
-    chunk_overlap: int = 50
-    top_k_results: int = 5
+    chunk_size: int = 1000
+    chunk_overlap: int = 150
+    top_k_results: int = 8
     persist_directory: str = "db/"
     
     # Authentication settings
@@ -31,7 +31,6 @@ class Settings(BaseSettings):
     
     # Web scraper / crawler settings
     scraper_urls: List[str] = [
-
         "https://niti.gov.in/",
         "https://agriwelfare.gov.in/",
         "https://www.myscheme.gov.in/",
@@ -45,7 +44,7 @@ class Settings(BaseSettings):
     )
     # Crawler-specific settings
     crawler_max_depth: int = 5
-    crawler_max_pages_per_domain: int = 500
+    crawler_max_pages_per_domain: int = 800
     crawler_request_delay: float = 1.5
     crawler_max_retries: int = 3
     crawler_respect_robots: bool = True
@@ -55,12 +54,12 @@ class Settings(BaseSettings):
         "agriwelfare.gov.in",
         "rural.nic.in",
         "myscheme.gov.in",
-        "pib.gov.in"
     ]
     crawler_path_preferences: List[str] = [
         "/policies/", "/schemes/", "/documents/",
         "/publications/", "/programs/", "/initiatives/",
-        "/scheme", "/yojana"
+        "/scheme", "/yojana", "/search/", "/find-scheme",
+        "/benefits/", "/eligibility/", "/apply/",
     ]
     crawler_state_file: str = "crawl_state.json"
     crawler_pdf_temp_dir: str = "tmp/policy_pdfs"

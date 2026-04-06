@@ -72,7 +72,10 @@ def main():
     )
 
     if results["errors"] > 0:
-        logger.warning(f"{results['errors']} error(s) — see logs above")
+        logger.warning(f"{results['errors']} error(s) during crawl — see logs above")
+
+    if results["chunks_upserted"] == 0:
+        logger.error("No data collected — exiting with failure")
         sys.exit(1)
 
 

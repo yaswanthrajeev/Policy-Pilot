@@ -88,9 +88,9 @@ conversation_memory = ConversationMemory(max_history_items=settings.max_history_
 # Advanced pipeline components
 from groq import Groq as _Groq
 _groq_raw = _Groq(api_key=settings.groq_api_key)
-intent_extractor = IntentExtractor(client=_groq_raw, model_name=settings.model_name)
+intent_extractor = IntentExtractor(client=_groq_raw, model_name="llama-3.1-8b-instant")
 user_memory_manager = UserMemoryManager()
-reranker = ChunkReranker(top_n=3, use_cross_encoder=False)  # keyword-based by default
+reranker = ChunkReranker(top_n=6, use_cross_encoder=False)  # keyword-based by default
 response_validator = ResponseValidator(min_grounding_ratio=0.10)
 
 # RAG Chain orchestrator
